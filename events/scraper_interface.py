@@ -20,7 +20,8 @@ class Event:
     geo_lon: Optional[float]
     price: Optional[str]
     image_url: List[str]
-    series_id: List[str]
+    series_id: Optional[List[str]] = None
+    id: Optional[int] = None  # database id, if this event is already stored
 
 
 @dataclass

@@ -67,7 +67,7 @@ class DatesMdScraper(ScraperInterface):
             classes = nxt.get("class") or []
             if "hidden" not in classes:
                 return True
-        nxt2 = soup.select_one("div.paginatorstatic a.next")
+        nxt2 = soup.select_one("div.paginator_static a.next")
         return nxt2 is not None
 
     def parse_detail_page(self, html: str) -> dict:
@@ -155,7 +155,7 @@ class DatesMdScraper(ScraperInterface):
                     event_url = "https://" + event_url[7:]
                 if not event_url.startswith("http"):
                     event_url = BASE_URL + event_url
-                slug_url = re.sub(r"\?occdtstart=.*$", "", event_url)
+                slug_url = re.sub(r"\?occ_dtstart=.*$", "", event_url)
                 if slug_url not in seen_urls:
                     seen_urls.add(slug_url)
                     stub["_detail_url"] = slug_url
@@ -214,7 +214,16 @@ class DatesMdScraper(ScraperInterface):
             name = str(src.get("name") or stub.get("name", ""))
             description = str(src.get("description") or stub.get("description", ""))
             category = str(detail.get("_category", ""))
-            keywords = src.get("keywords", [])
+            raw_keywords = src.get("keywords", [])
+            if isinstance(raw_keywords, str):
+                # schema.org keywords is often one comma-separated string,
+                # not a list -- split it here so merge.py's _union() gets
+                # atomic terms instead of one opaque blob per source.
+                keywords = [k.strip() for k in raw_keywords.split(",") if k.strip()]
+            elif isinstance(raw_keywords, list):
+                keywords = raw_keywords
+            else:
+                keywords = []
             start_iso = self._standardize_iso(
                 str(src.get("startDate") or stub.get("startDate", ""))
             )
@@ -229,17 +238,21 @@ class DatesMdScraper(ScraperInterface):
             image_url = str(src.get("image") or stub.get("image", "") or "")
             source_url = canonical
 
-            # Occurrence dates
+            # Occurrence datetimes -- kept as full ISO strings (HH:MM
+            # preserved) all the way through to the Event. `[:10]` is only
+            # ever applied later as a day-bucket key, never to this value,
+            # otherwise every occurrence lands on midnight regardless of
+            # its real start time.
             all_occs = detail.get("_all_occurrences", [])
             if not all_occs and start_iso:
-                all_occs = [start_iso[:10]]
-            occ_dates = [dt[:10] for dt in all_occs if dt]
+                all_occs = [start_iso]
+            occurrences = [dt for dt in all_occs if dt]
 
             # scrape_until filter — skip entire event if earliest occurrence is beyond cutoff
-            if occ_dates:
-                earliest = min(occ_dates)
+            if occurrences:
+                earliest = min(occurrences)
                 try:
-                    earliest_dt = datetime.fromisoformat(earliest).replace(
+                    earliest_dt = datetime.fromisoformat(earliest[:19]).replace(
                         tzinfo=timezone.utc
                     )
                     if earliest_dt > config.scrape_until:
@@ -253,13 +266,17 @@ class DatesMdScraper(ScraperInterface):
             raw_group = f"{normalize(clean_name)}|{normalize(venue_name)}"
             group_key = hashlib.sha256(raw_group.encode()).hexdigest()[:10]
 
-            for occ_date in occ_dates:
-                # Per-occurrence scrape_until filter
+            for occ in occurrences:
+                # Per-occurrence date-window filter (both ends -- an
+                # unparseable value falls through and is kept, matching
+                # the leniency of the earliest-occurrence check above).
                 try:
-                    occ_dt = datetime.fromisoformat(occ_date).replace(
+                    occ_dt = datetime.fromisoformat(occ[:19]).replace(
                         tzinfo=timezone.utc
                     )
                     if occ_dt > config.scrape_until:
+                        continue
+                    if occ_dt < config.scraper_after:
                         continue
                 except ValueError:
                     pass
@@ -272,7 +289,7 @@ class DatesMdScraper(ScraperInterface):
                         "description": description,
                         "category": category,
                         "keywords": keywords,
-                        "occ_date": occ_date,
+                        "occ_iso": occ[:19],
                         "end_iso": end_iso,
                         "venue_name": venue_name,
                         "address": address,
@@ -283,7 +300,7 @@ class DatesMdScraper(ScraperInterface):
                     }
                 )
 
-            # log.info(f"  [{i}/{total}] {name[:60]} ({len(occ_dates)} occurrences)")
+            # log.info(f"  [{i}/{total}] {name[:60]} ({len(occurrences)} occurrences)")
 
         # series linking + Event creation
         # Group by group_key → assign shared series_id to recurring events
@@ -301,12 +318,12 @@ class DatesMdScraper(ScraperInterface):
             for idx in indices:
                 item = intermediate[idx]
 
-                occ_date = item["occ_date"]
+                occ_iso = item["occ_iso"]
                 image_url = item["image_url"]
 
                 try:
                     start_dt: datetime | None = datetime.fromisoformat(
-                        occ_date
+                        occ_iso
                     ).replace(tzinfo=timezone.utc)
                 except ValueError:
                     start_dt = None
@@ -328,11 +345,7 @@ class DatesMdScraper(ScraperInterface):
                     source_url=[item["source_url"]],
                     scraped_at=datetime.now(timezone.utc),
                     description=item["description"],
-                    keywords=(
-                        item["keywords"]
-                        if isinstance(item["keywords"], list)
-                        else [item["keywords"]]
-                    ),
+                    keywords=item["keywords"],  # already a list -- split at extraction time
                     start_iso=start_dt,
                     end_iso=end_dt,
                     venue_name=item["venue_name"],

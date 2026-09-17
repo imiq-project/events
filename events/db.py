@@ -55,6 +55,42 @@ class Database:
                     return dt
             return None
 
+    _EVENT_COLUMNS = (
+        "id, event_name, source, source_url, scraped_at, description, keywords, "
+        "start_iso, end_iso, venue_name, address, geo_lat, geo_lon, price, "
+        "image_url, series_id"
+    )
+
+    @staticmethod
+    def _row_to_event(row) -> Event:
+        (
+            id_, event_name, source, source_url, scraped_at, description, keywords,
+            start_iso, end_iso, venue_name, address, geo_lat, geo_lon, price,
+            image_url, series_id,
+        ) = row
+        if start_iso is not None and start_iso.tzinfo is None:
+            start_iso = start_iso.replace(tzinfo=timezone.utc)
+        if end_iso is not None and end_iso.tzinfo is None:
+            end_iso = end_iso.replace(tzinfo=timezone.utc)
+        return Event(
+            id=id_,
+            event_name=event_name,
+            source=source,
+            source_url=source_url,
+            scraped_at=scraped_at,
+            description=description,
+            keywords=keywords,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            venue_name=venue_name,
+            address=address,
+            geo_lat=geo_lat,
+            geo_lon=geo_lon,
+            price=price,
+            image_url=image_url,
+            series_id=series_id,
+        )
+
     def get_all_events(
         self,
         from_date: Optional[datetime] = None,
@@ -62,7 +98,7 @@ class Database:
     ) -> List[Event]:
         with self._get_connection() as conn:
             with conn.cursor() as cursor:
-                query = "SELECT event_name, source, source_url, scraped_at, description, keywords, start_iso, end_iso, venue_name, address, geo_lat, geo_lon, price, image_url, series_id FROM events"
+                query = f"SELECT {self._EVENT_COLUMNS} FROM events"
                 params = {}
                 clauses: list[str] = []
 
@@ -79,40 +115,83 @@ class Database:
                 cursor.execute(query, params)
                 rows = cursor.fetchall()
 
-        events: List[Event] = []
-        for row in rows:
-            event_name, source, source_url, scraped_at, description, keywords, start_iso, end_iso, venue_name, address, geo_lat, geo_lon, price, image_url, series_id = row
-            if start_iso is not None and start_iso.tzinfo is None:
-                start_iso = start_iso.replace(tzinfo=timezone.utc)
-            if end_iso is not None and end_iso.tzinfo is None:
-                end_iso = end_iso.replace(tzinfo=timezone.utc)
-            events.append(
-                Event(
-                    event_name=event_name,
-                    source=source,
-                    source_url=source_url,
-                    scraped_at=scraped_at,
-                    description=description,
-                    keywords=keywords,
-                    start_iso=start_iso,
-                    end_iso=end_iso,
-                    venue_name=venue_name,
-                    address=address,
-                    geo_lat=geo_lat,
-                    geo_lon=geo_lon,
-                    price=price,
-                    image_url=image_url,
-                    series_id=series_id,
+        return [self._row_to_event(row) for row in rows]
+
+    def get_stale_events(
+        self, from_date: datetime, scraped_before: datetime, limit: int
+    ) -> List[Event]:
+        """
+        Up to `limit` upcoming events (start_iso >= from_date) last scraped
+        before `scraped_before`, oldest-scraped first. Filtering, ordering,
+        and the limit all happen in SQL instead of pulling every upcoming
+        event into Python just to sort and slice off the first `limit`.
+        """
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT {self._EVENT_COLUMNS} FROM events
+                    WHERE start_iso >= %(from_date)s
+                      AND scraped_at < %(scraped_before)s
+                    ORDER BY scraped_at ASC
+                    LIMIT %(limit)s;
+                    """,
+                    {
+                        "from_date": from_date,
+                        "scraped_before": scraped_before,
+                        "limit": limit,
+                    },
                 )
-            )
-        return events
+                rows = cursor.fetchall()
+
+        return [self._row_to_event(row) for row in rows]
+
+    def get_scrape_progress(self, source_name: str) -> Optional[datetime]:
+        """How far `source_name` has been scraped up to (its last
+        `scrape_until`), or None if it's never been scraped."""
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT scraped_until FROM scrape_progress WHERE source_name = %(source_name)s",
+                    {"source_name": source_name},
+                )
+                result = cursor.fetchone()
+        if not result or result[0] is None:
+            return None
+        dt = result[0]
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+
+    def set_scrape_progress(self, source_name: str, scraped_until: datetime) -> None:
+        """Record that `source_name` has now been scraped up to
+        `scraped_until`, regardless of how many events that run found --
+        an empty window still counts as scraped, so progress doesn't stall
+        re-requesting the same date range forever."""
+        with self._get_connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO scrape_progress (source_name, scraped_until)
+                    VALUES (%(source_name)s, %(scraped_until)s)
+                    ON CONFLICT (source_name) DO UPDATE SET
+                        scraped_until = EXCLUDED.scraped_until
+                    """,
+                    {"source_name": source_name, "scraped_until": scraped_until},
+                )
+                conn.commit()
 
 
     def upsert_events(self, events: list[Event]):
+        """
+        Insert events that have no `id` yet; update the existing row (by `id`)
+        for events that do. Never deletes.
+        """
         with self._get_connection() as conn:
             with conn.cursor() as cursor:
                 for e in events:
                     row = {
+                        "id": e.id,
                         "event_name": e.event_name,
                         "source": e.source,
                         "source_url": e.source_url,
@@ -129,20 +208,44 @@ class Database:
                         "image_url": e.image_url,
                         "series_id": e.series_id,
                     }
-                    cursor.execute(
-                        """
-                        INSERT INTO events (
-                            event_name, source, source_url,
-                            scraped_at, description, keywords, start_iso, end_iso,
-                            venue_name, address, geo_lat, geo_lon, price,
-                            image_url, series_id
-                        ) VALUES (
-                            %(event_name)s, %(source)s, %(source_url)s,
-                            %(scraped_at)s, %(description)s, %(keywords)s, %(start_iso)s, %(end_iso)s,
-                            %(venue_name)s, %(address)s, %(geo_lat)s, %(geo_lon)s, %(price)s,
-                            %(image_url)s, %(series_id)s
+                    if e.id is not None:
+                        cursor.execute(
+                            """
+                            UPDATE events SET
+                                event_name = %(event_name)s,
+                                source = %(source)s,
+                                source_url = %(source_url)s,
+                                scraped_at = %(scraped_at)s,
+                                description = %(description)s,
+                                keywords = %(keywords)s,
+                                start_iso = %(start_iso)s,
+                                end_iso = %(end_iso)s,
+                                venue_name = %(venue_name)s,
+                                address = %(address)s,
+                                geo_lat = %(geo_lat)s,
+                                geo_lon = %(geo_lon)s,
+                                price = %(price)s,
+                                image_url = %(image_url)s,
+                                series_id = %(series_id)s
+                            WHERE id = %(id)s
+                            """,
+                            row,
                         )
-                        """,
-                        row,
-                    )
+                    else:
+                        cursor.execute(
+                            """
+                            INSERT INTO events (
+                                event_name, source, source_url,
+                                scraped_at, description, keywords, start_iso, end_iso,
+                                venue_name, address, geo_lat, geo_lon, price,
+                                image_url, series_id
+                            ) VALUES (
+                                %(event_name)s, %(source)s, %(source_url)s,
+                                %(scraped_at)s, %(description)s, %(keywords)s, %(start_iso)s, %(end_iso)s,
+                                %(venue_name)s, %(address)s, %(geo_lat)s, %(geo_lon)s, %(price)s,
+                                %(image_url)s, %(series_id)s
+                            )
+                            """,
+                            row,
+                        )
                 conn.commit()

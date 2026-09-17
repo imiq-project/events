@@ -14,16 +14,19 @@ from abc import ABC, abstractmethod
 from .scraper_interface import Event
 
 _RETRY_ATTEMPTS = 4
-_RETRY_BACKOFF = [10, 30, 60, 120]
 _REQUEST_TIMEOUT = 20
 
 
-def _backoff_sleep(attempt: int):
+def _backoff_sleep(attempt: int) -> float:
+    """Sleeps, and returns the actual number of seconds it slept, so
+    callers can log the real duration instead of a value that was never
+    passed to time.sleep()."""
     base = 30 * (2 ** (attempt - 1))  # 30, 60, 120, 240s
     jitter = random.uniform(0, base * 0.3)
     wait = base + jitter
     log.warning(f"  backing off {wait:.0f}s (attempt {attempt})")
     time.sleep(wait)
+    return wait
 
 
 def fetch(url: str, session) -> str | None:
@@ -39,18 +42,16 @@ def fetch(url: str, session) -> str | None:
                 r.encoding = "utf-8"
                 return r.text
             elif r.status_code in (503, 429, 502, 504):
-                wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
-                _backoff_sleep(attempt)
+                wait = _backoff_sleep(attempt)
                 log.warning(
-                    f"HTTP {r.status_code}” retrying in {wait}s (attempt {attempt+1}): {url}"
+                    f"HTTP {r.status_code}: retrying in {wait:.0f}s (attempt {attempt+1}): {url}"
                 )
             else:
-                log.warning(f"HTTP {r.status_code}” skipping: {url}")
+                log.warning(f"HTTP {r.status_code}: skipping: {url}")
                 return None
         except requests.RequestException as e:
-            wait = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
-            log.warning(f"Request error ({e})” retrying in {wait}s")
-            _backoff_sleep(attempt)
+            wait = _backoff_sleep(attempt)
+            log.warning(f"Request error ({e}): retrying in {wait:.0f}s")
     log.error(f"All {_RETRY_ATTEMPTS} attempts failed for {url}")
     return None
 
@@ -121,28 +122,37 @@ def parse_time_range(time_text: str) -> tuple[str | None, str | None]:
 
 def dedup_exact_url(events: List[Event]) -> List[Event]:
     """
-    This is to remove duplicate Event objects that share the same canonical URL.
-    Keeps the first occurrence. Call this as the last step in scrape_events():
+    Remove duplicate Event objects that share the same canonical URL AND
+    the same calendar day. Keeps the first occurrence. Call this as the
+    last step in scrape_events():
 
         return ScraperInterface._dedup_exact_url(final_events)
+
+    Keying on (url, day) rather than url alone matters for a recurring
+    event: every occurrence of a multi-date series shares one canonical
+    page URL, so url-only keying collapsed a 3-date series down to its
+    first date. Two occurrences on the *same* day and URL (a genuine
+    listing-page duplicate) still collapse to one.
 
     This only catches duplicates produced by a single scraper (e.g. the
     same event appearing on multiple listing pages). Cross-source duplicates
     are handled later by find_and_handle_duplicates().
     """
-    seen_urls: set[str] = set()
+    seen: set[tuple[str, object]] = set()
     result: list[Event] = []
 
     for event in events:
-        canonical_urls = {
-            url.split("?")[0].rstrip("/").lower() for url in event.source_url if url
+        day = event.start_iso.date() if event.start_iso else None
+        keys = {
+            (url.split("?")[0].rstrip("/").lower(), day)
+            for url in event.source_url if url
         }
-        # Skip if ALL canonical URLs have already been seen
-        if canonical_urls and canonical_urls.issubset(seen_urls):
-            log.debug(f"_dedup_exact_url: dropping duplicate {event.source_url}")
+        # Skip if ALL (url, day) keys have already been seen
+        if keys and keys.issubset(seen):
+            log.debug(f"_dedup_exact_url: dropping duplicate {event.source_url} ({day})")
             continue
 
-        seen_urls.update(canonical_urls)
+        seen.update(keys)
         result.append(event)
 
     before, after = len(events), len(result)
