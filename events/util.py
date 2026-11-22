@@ -1,6 +1,4 @@
-import os
 import re
-import hashlib
 import requests
 import time, random
 import unicodedata
@@ -54,34 +52,6 @@ def fetch(url: str, session) -> str | None:
             log.warning(f"Request error ({e}): retrying in {wait:.0f}s")
     log.error(f"All {_RETRY_ATTEMPTS} attempts failed for {url}")
     return None
-
-
-def download_image(url: str, images_dir: str, session) -> str | None:
-    """
-    Download image from url into images_dir/<hash>.<ext>.
-    Skips if already exists. Returns local path or None.
-    Override if a scraper needs special auth or different naming.
-    """
-    if not url:
-        return None
-    img_hash = hashlib.sha256(url.encode()).hexdigest()[:12]
-    ext = os.path.splitext(url.split("?")[0])[-1].lower()
-    if ext not in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg"):
-        ext = ".jpg"
-    local_path = os.path.join(images_dir, f"{img_hash}{ext}")
-    if os.path.exists(local_path):
-        return local_path
-    try:
-        r = session.get(url, timeout=_REQUEST_TIMEOUT, stream=True)
-        r.raise_for_status()
-        os.makedirs(images_dir, exist_ok=True)
-        with open(local_path, "wb") as f:
-            for chunk in r.iter_content(8192):
-                f.write(chunk)
-        return local_path
-    except Exception as e:
-        log.warning(f"Image download failed ({url}): {e}")
-        return None
 
 
 def normalize(text: str) -> str:

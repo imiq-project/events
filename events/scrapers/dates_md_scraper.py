@@ -11,7 +11,7 @@ from typing import List, Optional, Tuple
 from collections import defaultdict
 
 from events.scraper_interface import ScraperInterface, ScraperConfig, Event
-from events.util import fetch, normalize, download_image, dedup_exact_url
+from events.util import fetch, normalize, dedup_exact_url
 
 BASE_URL = "https://www.dates-md.de"
 LISTING_URL = f"{BASE_URL}/search/event/veranstaltungen-magdeburg/"

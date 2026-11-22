@@ -18,6 +18,7 @@ dummy test pinned the "should be at 11:00" issue. Search "KNOWN BUG" to
 find them; each has a comment explaining what's wrong and why.
 """
 from unittest import TestCase, mock
+import json
 import responses
 import datetime
 from pathlib import Path
@@ -52,6 +53,21 @@ def listing_url(after: str, until: str, page: int = 1) -> str:
 
 def load(name: str) -> str:
     return (fixtures_dir / name).read_text()
+
+
+def inline_listing(*stubs: dict, next_page: bool = False) -> str:
+    """A listing page built from the given ld+json Event stubs, for edge
+    cases too small to deserve their own fixture file."""
+    blocks = "".join(
+        f'<script type="application/ld+json">{json.dumps({"@type": "Event", **stub})}</script>'
+        for stub in stubs
+    )
+    nav = (
+        '<a rel="next" class="next" href="?page=2">Nächste</a>'
+        if next_page
+        else '<a class="next hidden">Nächste</a>'
+    )
+    return f"<!doctype html><html><body>{blocks}{nav}</body></html>"
 
 
 class _NoSleepTestCase(TestCase):
@@ -172,6 +188,17 @@ class DatesMdDetailParsingTest(TestCase):
         )
         detail = self.scraper.parse_detail_page(html)
         self.assertEqual(detail["_canonical_url"], "")
+
+    def test_malformed_ld_json_block_is_skipped_and_the_next_valid_one_is_used(self):
+        html = (
+            "<html><body>"
+            '<script type="application/ld+json">{oops</script>'
+            '<script type="application/ld+json"></script>'
+            '<script type="application/ld+json">{"@type": "Event", "keywords": "a, b"}</script>'
+            "</body></html>"
+        )
+        detail = self.scraper.parse_detail_page(html)
+        self.assertEqual(detail["keywords"], "a, b")
 
 
 # ---------------------------------------------------------------------------
@@ -534,10 +561,11 @@ class DatesMdErrorHandlingTest(_NoSleepTestCase):
         self.assertEqual(events[0].venue_name, "Test Venue")  # from the stub, not a detail page
 
     @responses.activate
-    def test_consecutive_detail_errors_abort_remaining_detail_fetches(self):
+    def test_detail_errors_below_the_limit_do_not_abort(self):
         # 3 stubs, all detail fetches fail. MAX_DETAIL_ERR is 10, so this
-        # alone won't trip the abort -- but it must not raise, and every
-        # event must still be produced from its listing stub.
+        # stays under the abort threshold: it must not raise, and every
+        # event must still be produced from its listing stub. The abort
+        # itself is covered in DatesMdEdgeCaseTest.
         html = "<!doctype html><html><body>" + "".join(
             f'<script type="application/ld+json">{{"@type":"Event","name":"E{i}",'
             f'"startDate":"2026-09-08T1{i}:00:00","endDate":"2026-09-08T1{i}:30:00",'
@@ -550,3 +578,111 @@ class DatesMdErrorHandlingTest(_NoSleepTestCase):
         scraper = DatesMdScraper(check_details_pages=True, max_pages=1)
         events = scraper.scrape_events(config("2026-09-08", "2026-09-09"))
         self.assertEqual(len(events), 3)
+
+
+# ---------------------------------------------------------------------------
+# scrape_events: small edge cases built from inline HTML
+# ---------------------------------------------------------------------------
+class DatesMdEdgeCaseTest(_NoSleepTestCase):
+
+    def _scrape(self, html, *, after="2026-09-08", until="2026-09-09", **scraper_kwargs):
+        responses.get(listing_url(after, until), body=html)
+        scraper = DatesMdScraper(max_pages=1, **scraper_kwargs)
+        return scraper.scrape_events(config(after, until))
+
+    @responses.activate
+    def test_stub_without_a_url_is_skipped(self):
+        events = self._scrape(
+            inline_listing(
+                {"name": "No URL", "startDate": "2026-09-08T10:00:00"},
+                {"name": "With URL", "startDate": "2026-09-08T11:00:00",
+                 "url": "https://www.dates-md.de/events/with-url/"},
+            )
+        )
+        self.assertEqual([e.event_name for e in events], ["With URL"])
+
+    @responses.activate
+    def test_http_url_is_upgraded_to_https_and_relative_url_gets_the_base(self):
+        events = self._scrape(
+            inline_listing(
+                {"name": "Plain http", "startDate": "2026-09-08T10:00:00",
+                 "url": "http://www.dates-md.de/events/a/"},
+                {"name": "Relative", "startDate": "2026-09-08T11:00:00",
+                 "url": "/events/b/"},
+            )
+        )
+        urls = {e.event_name: e.source_url for e in events}
+        self.assertEqual(urls["Plain http"], ["https://www.dates-md.de/events/a/"])
+        self.assertEqual(urls["Relative"], ["https://www.dates-md.de/events/b/"])
+
+    @responses.activate
+    def test_empty_follow_up_page_ends_pagination(self):
+        stub = {"name": "Only Event", "startDate": "2026-09-08T10:00:00",
+                "url": "https://www.dates-md.de/events/only/"}
+        responses.get(listing_url("2026-09-08", "2026-09-09", 1), body=inline_listing(stub, next_page=True))
+        responses.get(listing_url("2026-09-08", "2026-09-09", 2), body=load("empty_listing.html"))
+        scraper = DatesMdScraper(max_pages=5)
+        events = scraper.scrape_events(config("2026-09-08", "2026-09-09"))
+        self.assertEqual([e.event_name for e in events], ["Only Event"])
+        self.assertEqual(len(responses.calls), 2)  # page 3 is never requested
+
+    @responses.activate
+    def test_detail_errors_at_the_limit_abort_remaining_detail_fetches(self):
+        stubs = [
+            {"name": f"E{i}", "startDate": f"2026-09-08T1{i}:00:00",
+             "url": f"https://www.dates-md.de/events/e{i}/"}
+            for i in range(1, 4)
+        ]
+        responses.get(listing_url("2026-09-08", "2026-09-09"), body=inline_listing(*stubs))
+        for i in range(1, 4):
+            responses.add(responses.GET, f"https://www.dates-md.de/events/e{i}/", status=500)
+        with mock.patch("events.scrapers.dates_md_scraper.MAX_DETAIL_ERR", 2):
+            scraper = DatesMdScraper(check_details_pages=True, max_pages=1)
+            events = scraper.scrape_events(config("2026-09-08", "2026-09-09"))
+        requested = [c.request.url for c in responses.calls]
+        self.assertNotIn("https://www.dates-md.de/events/e3/", requested)
+        # The stub that trips the limit is dropped along with everything
+        # after it; only the stub before it survives.
+        self.assertEqual([e.event_name for e in events], ["E1"])
+
+    @responses.activate
+    def test_keywords_that_are_not_a_string_or_list_become_an_empty_list(self):
+        events = self._scrape(
+            inline_listing(
+                {"name": "Null", "startDate": "2026-09-08T10:00:00", "keywords": None,
+                 "url": "https://www.dates-md.de/events/null/"},
+                {"name": "List", "startDate": "2026-09-08T11:00:00", "keywords": ["a", "b"],
+                 "url": "https://www.dates-md.de/events/list/"},
+            )
+        )
+        kw = {e.event_name: e.keywords for e in events}
+        self.assertEqual(kw["Null"], [])
+        self.assertEqual(kw["List"], ["a", "b"])
+
+    @responses.activate
+    def test_unparseable_dates_are_kept_as_none_not_dropped(self):
+        events = self._scrape(
+            inline_listing(
+                {"name": "Bad start", "startDate": "bald", "endDate": "2026-09-08T12:00:00",
+                 "url": "https://www.dates-md.de/events/bad-start/"},
+                {"name": "Bad end", "startDate": "2026-09-08T10:00:00", "endDate": "irgendwann",
+                 "url": "https://www.dates-md.de/events/bad-end/"},
+            )
+        )
+        by_name = {e.event_name: e for e in events}
+        self.assertEqual(len(events), 2)
+        self.assertIsNone(by_name["Bad start"].start_iso)
+        self.assertIsNotNone(by_name["Bad start"].end_iso)
+        self.assertEqual(by_name["Bad end"].start_iso, date_with_tz("2026-09-08T10:00:00"))
+        self.assertIsNone(by_name["Bad end"].end_iso)
+
+    @responses.activate
+    def test_later_occurrences_past_scrape_until_are_dropped_individually(self):
+        # detail_full has occurrences on 20/21/22 June. The earliest is
+        # inside the window, so the event itself is kept, but the 22nd is
+        # past scrape_until and must not come through.
+        responses.get(listing_url("2026-06-01", "2026-06-21"), body=load("listing_for_detail_full.html"))
+        responses.get("https://www.dates-md.de/events/python-conf/", body=load("detail_full.html"))
+        scraper = DatesMdScraper(check_details_pages=True, max_pages=1)
+        events = scraper.scrape_events(config("2026-06-01", "2026-06-21"))
+        self.assertEqual(sorted(e.start_iso.day for e in events), [20, 21])

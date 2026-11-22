@@ -312,6 +312,34 @@ class MergeTwoFieldRulesTest(TestCase):
         self.assertEqual(_merge_two(a, b).price, "19.99")
         self.assertEqual(_merge_two(b, a).price, "19.99")
 
+    def test_geo_only_one_side_has_coordinates_in_either_order(self):
+        with_geo = make_event(geo_lat=52.13, geo_lon=11.64)
+        without = make_event(geo_lat=None, geo_lon=None)
+        for a, b in [(with_geo, without), (without, with_geo)]:
+            merged = _merge_two(a, b)
+            self.assertEqual((merged.geo_lat, merged.geo_lon), (52.13, 11.64))
+
+    def test_geo_neither_side_has_coordinates(self):
+        merged = _merge_two(make_event(geo_lat=None, geo_lon=None), make_event(geo_lat=None, geo_lon=None))
+        self.assertEqual((merged.geo_lat, merged.geo_lon), (None, None))
+
+    def test_geo_half_set_on_each_side_is_kept_per_axis(self):
+        # Neither side has a complete pair, so there's no pair to prefer;
+        # each axis falls back to whichever side has it.
+        a = make_event(geo_lat=52.13, geo_lon=None)
+        b = make_event(geo_lat=None, geo_lon=11.64)
+        merged = _merge_two(a, b)
+        self.assertEqual((merged.geo_lat, merged.geo_lon), (52.13, 11.64))
+
+    def test_geo_complete_pair_beats_a_half_set_pair(self):
+        # A complete pair must win as a unit, never be recombined with the
+        # other side's lone lat.
+        complete = make_event(geo_lat=1.0, geo_lon=2.0)
+        half = make_event(geo_lat=9.0, geo_lon=None)
+        for a, b in [(complete, half), (half, complete)]:
+            merged = _merge_two(a, b)
+            self.assertEqual((merged.geo_lat, merged.geo_lon), (1.0, 2.0))
+
     def test_canonical_strips_scheme_query_and_trailing_slash_and_lowercases(self):
         self.assertEqual(_canonical("https://X.com/Event/?utm=abc"), "x.com/event")
         self.assertEqual(_canonical("https://x.com/event"), "x.com/event")
