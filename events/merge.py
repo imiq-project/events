@@ -4,17 +4,24 @@ from typing import List
 from .scraper_interface import Event
 
 def _canonical(url: str) -> str:
-    """Strip query-string noise so URLs from different sources can match."""
+    """Strip scheme and query-string noise so URLs from different sources
+    can match (http:// vs https:// is the same resource)."""
+    url = url.split("://", 1)[-1]
     return url.split("?")[0].rstrip("/").lower()
 
 
 def _prefer(a: str, b: str) -> str:
-    """Return the longer / non-empty string."""
+    """Return the longer / non-empty string. On an exact length tie, pick
+    deterministically (alphabetically smallest) so merge_events(a, b)
+    and merge_events(b, a) always agree, instead of silently favoring
+    whichever side happened to be `base`."""
     if not a:
         return b
     if not b:
         return a
-    return a if len(a) >= len(b) else b
+    if len(a) != len(b):
+        return a if len(a) > len(b) else b
+    return min(a, b)
 
 
 def _union(a: list | None, b: list | None) -> list:
@@ -35,29 +42,65 @@ def _merge_two(base: Event, other: Event) -> Event:
 
     Rules:
     - List fields        → union (order-stable, no duplicates)
-    - Scalar strings     → prefer longer / non-empty
+    - Scalar strings     → prefer longer / non-empty; deterministic
+                            (alphabetically smallest) on an exact tie,
+                            so the result doesn't depend on merge order
     - Dates              → prefer whichever is set; keep base on conflict
-    - Coords             → keep base if set, else take other
+    - Coords             → keep whichever side has a complete (lat, lon)
+                            pair; if both do, take the pair that sorts
+                            first as a tuple (deterministic, same reason
+                            as above) -- never mixes lat from one side
+                            with lon from the other
     - series_id          → union
     - scraped_at         → take the more recent timestamp
+    - id                 → whichever side has it set survives the merge;
+                            if both sides have a (database) id set, that
+                            means two already-persisted rows collided on the
+                            same source URL, which should never happen, so
+                            this raises instead of silently picking one.
     """
+    if base.id is not None and other.id is not None and base.id != other.id:
+        raise ValueError(
+            f"cannot merge two events that both have a database id "
+            f"({base.id} and {other.id})"
+        )
+
+    # geo: compare (lat, lon) as one pair, not lat/lon independently --
+    # otherwise a base with only geo_lat set and an other with only geo_lon
+    # set (or two differing pairs) can be recombined into a coordinate that
+    # matches neither original source. Deterministic on a tie, same reason
+    # as _prefer().
+    base_geo_complete = base.geo_lat is not None and base.geo_lon is not None
+    other_geo_complete = other.geo_lat is not None and other.geo_lon is not None
+    if base_geo_complete and other_geo_complete:
+        geo_lat, geo_lon = min(
+            (base.geo_lat, base.geo_lon), (other.geo_lat, other.geo_lon)
+        )
+    elif base_geo_complete:
+        geo_lat, geo_lon = base.geo_lat, base.geo_lon
+    elif other_geo_complete:
+        geo_lat, geo_lon = other.geo_lat, other.geo_lon
+    else:
+        geo_lat = base.geo_lat if base.geo_lat is not None else other.geo_lat
+        geo_lon = base.geo_lon if base.geo_lon is not None else other.geo_lon
+
     return Event(
+        id                = base.id if base.id is not None else other.id,
         event_name        = _prefer(base.event_name,  other.event_name),
         source            = _union(base.source,        other.source),
         source_url        = _union(base.source_url,    other.source_url),
         scraped_at        = max(base.scraped_at, other.scraped_at),
-        description       = _union(base.description,   other.description) or None,
-        keywords          = _union(base.keywords,       other.keywords)    or None,
+        description       = _prefer(base.description,  other.description),
+        keywords          = _union(base.keywords,       other.keywords),
         start_iso         = base.start_iso  or other.start_iso,
         end_iso           = base.end_iso    or other.end_iso,
         venue_name        = _prefer(base.venue_name or "", other.venue_name or "") or None,
         address           = _prefer(base.address or "",    other.address or "")    or None,
-        geo_lat           = base.geo_lat  if base.geo_lat  is not None else other.geo_lat,
-        geo_lon           = base.geo_lon  if base.geo_lon  is not None else other.geo_lon,
+        geo_lat           = geo_lat,
+        geo_lon           = geo_lon,
         price             = _prefer(base.price or "",  other.price or "") or None,
-        image_url         = _union(base.image_url,         other.image_url)         or None,
-        image_local_path  = _union(base.image_local_path,  other.image_local_path)  or None,
-        series_id         = _union(base.series_id,         other.series_id)         or None,
+        image_url         = _union(base.image_url,         other.image_url),
+        series_id         = _union(base.series_id,         other.series_id),
     )
 
 def merge_events(accumulated: List[Event], new_events: List[Event]) -> List[Event]:
